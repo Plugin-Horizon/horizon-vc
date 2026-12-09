@@ -110,7 +110,7 @@ impl State {
             ("invite" | "join" | "leave", _) if !self.cfg.enable_groups => {
                 reply("Groups are disabled on this server.")
             }
-            ("invite" | "join" | "leave", _) if !self.may(player, "voicechat.groups") => {
+            ("invite" | "join", _) if !self.may(player, "voicechat.groups") => {
                 reply("You don't have permission to use groups.")
             }
             ("invite", [name]) => {

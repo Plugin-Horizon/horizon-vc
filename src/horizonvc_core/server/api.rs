@@ -23,7 +23,8 @@ pub fn connection_of(player: u128) -> Option<Connection> {
         Some(Connection {
             installed: true,
             connected: v.connected,
-            disabled: v.disabled,
+            // As the voice routing's own view: a player denied voicechat.listen hears nothing (radio included).
+            disabled: v.disabled || !s.may(player, "voicechat.listen"),
             group: v.group,
         })
     })
@@ -449,7 +450,7 @@ impl State {
         sequence: i64,
         category: Option<&str>,
     ) -> Option<(SocketAddr, Vec<u8>)> {
-        let v = self.voicers.get(&to).filter(|v| v.connected)?;
+        let v = self.voicers.get(&to).filter(|v| v.connected && self.may(to, "voicechat.listen"))?;
         let addr = v.addr?;
         Some((addr, frame(&v.secret, &p::sound_in(channel, opus, sequence, None, category))))
     }
@@ -473,7 +474,7 @@ impl State {
             .voicers
             .iter()
             .filter_map(|(uuid, v)| {
-                let addr = v.addr.filter(|_| v.connected && !v.disabled)?;
+                let addr = v.addr.filter(|_| v.connected && !v.disabled && self.may(*uuid, "voicechat.listen"))?;
                 let o = self.online.get(uuid)?;
                 let d2: f64 = (0..3).map(|i| (o.pos[i] - pos[i]).powi(2)).sum();
                 (o.dimension == dimension && d2 <= limit)
@@ -644,6 +645,22 @@ mod tests {
         assert_eq!(r.i64(), Ok(3));
         assert_eq!(r.i32().map(|b| f32::from_bits(b as u32)), Ok(16.0));
         assert_eq!(r.bool(), Ok(false));
+    }
+
+    #[test]
+    fn a_player_denied_listen_gets_no_api_audio_and_reads_as_disabled() {
+        // The radio (coreradio) and every other mod's audio go through these paths; they ignored
+        // voicechat.listen while the player's own voice routing honoured it.
+        fn no_listen_for_2(player: u128, _level: u8, node: &str) -> bool {
+            !(player == 2 && node == "voicechat.listen")
+        }
+        let mut s = world();
+        s.permissions = no_listen_for_2;
+        assert!(s.static_frame(0x5151, 2, &[1], 7, None).is_none(), "static audio to a player denied listen");
+        assert!(s.static_frame(0x5151, 1, &[1], 7, None).is_some());
+        let frames = s.locational_frames(0x5151, "minecraft:overworld", [0.5, -60.0, 0.5], 16.0, &[9], 3, None);
+        let addrs: Vec<SocketAddr> = frames.iter().map(|(a, _)| *a).collect();
+        assert_eq!(addrs, vec!["127.0.0.1:40001".parse::<SocketAddr>().unwrap()]);
     }
 
     #[test]

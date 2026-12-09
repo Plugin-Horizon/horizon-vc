@@ -401,6 +401,9 @@ impl State {
                 self.voicers.get_mut(&player).unwrap().disabled = disabled;
                 self.broadcast_state(player);
             }
+            // Leaving needs no node: a player whose `voicechat.groups` was revoked while they were in a group
+            // must still be able to get out of it (else they stay in it, hearing and speaking, until they quit).
+            FromClient::LeaveGroup if self.cfg.enable_groups => self.leave(player),
             _ if !self.cfg.enable_groups || !self.may(player, "voicechat.groups") => {}
             FromClient::CreateGroup {
                 name,
@@ -436,7 +439,7 @@ impl State {
             FromClient::SetGroup { id, password } => {
                 let _ = self.join(player, id, password);
             }
-            FromClient::LeaveGroup => self.leave(player),
+            FromClient::LeaveGroup => {}
         }
     }
 
@@ -1125,6 +1128,37 @@ mod tests {
             .is_empty());
         s.mic_listeners.clear();
         assert_eq!(s.datagram(&client_frame(A, &sa, &mic), from, now).len(), 1);
+    }
+
+    #[test]
+    fn a_player_denied_groups_can_still_leave_their_group() {
+        let now = Instant::now();
+        let mut s = State::new(Config::default(), 25666);
+        connected(&mut s, now);
+        let create = || {
+            let mut w = Writer::default();
+            w.string("g").bool(false).string("").i16(p::NORMAL);
+            w.0
+        };
+        s.payload(A, "voicechat:create_group", &create(), now);
+        assert!(s.voicers[&A].group.is_some());
+        fn no_groups(_: u128, _: u8, node: &str) -> bool {
+            node != "voicechat.groups"
+        }
+        s.permissions = no_groups;
+        // The node was revoked while A is in the group: the leave packet still works.
+        s.payload(A, "voicechat:leave_group", &[], now);
+        assert_eq!(s.voicers[&A].group, None);
+        // So does /voicechat leave.
+        s.permissions = default_permissions;
+        s.payload(A, "voicechat:create_group", &create(), now);
+        s.permissions = no_groups;
+        assert!(s.voicers[&A].group.is_some());
+        assert_eq!(s.command(A, "voicechat leave"), Some(vec!["You left the group.".to_owned()]));
+        assert_eq!(s.voicers[&A].group, None);
+        // Creating and joining stay denied.
+        s.payload(A, "voicechat:create_group", &create(), now);
+        assert_eq!(s.voicers[&A].group, None);
     }
 
     #[test]

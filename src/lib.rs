@@ -72,6 +72,56 @@ fn node_answer(player: u128, level: u8, node: &str) -> bool {
     crate::horizonvc_core::server::default_permissions(player, level, node)
 }
 
+/// How often (in ticks) every online player's voice chat nodes are asked again, so a permission change (a
+/// LuckPerms edit) reaches the voice server within a second. A player seen for the first time is asked at once.
+const REFRESH_TICKS: u64 = 20;
+
+/// Server ticks seen by `server_tick` (the refresh clock).
+static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The players whose nodes are asked on `tick`: the ones without answers yet, and everyone on a refresh tick.
+fn due_players(answers: &[(u128, &'static str, bool)], online: &[u128], tick: u64) -> Vec<u128> {
+    online
+        .iter()
+        .copied()
+        .filter(|p| tick % REFRESH_TICKS == 0 || !answers.iter().any(|(q, _, _)| q == p))
+        .collect()
+}
+
+/// Keeps only the online players' answers and puts the fresh answers in place of the asked players' old ones.
+fn store_answers(
+    answers: &mut Vec<(u128, &'static str, bool)>,
+    online: &[u128],
+    fresh: Vec<(u128, &'static str, bool)>,
+) {
+    answers.retain(|(p, _, _)| online.contains(p) && !fresh.iter().any(|(q, _, _)| q == p));
+    answers.extend(fresh);
+}
+
+/// Asks the permission provider for the voice chat nodes of the players that are due (see `due_players`) and
+/// hands the core the check that reads those answers. Before this ran every tick, the provider was asked only
+/// when a player typed `/voicechat`, so a player denied `voicechat.speak` by LuckPerms still spoke until then.
+/// Any refusal of the typed query is a denial, never a grant (as in `run_mod_command`).
+fn refresh_node_answers(host: &mut dyn ServerHost, players: &[Seen]) {
+    let tick = TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let online: Vec<u128> = players.iter().map(|s| s.uuid).collect();
+    let due = match NODE_ANSWERS.lock() {
+        Ok(answers) => due_players(&answers, &online, tick),
+        Err(_) => return,
+    };
+    let mut fresh = Vec::new();
+    for s in players.iter().filter(|s| due.contains(&s.uuid)) {
+        for node in NODES {
+            fresh.push((s.uuid, node, s.player.permission_bool(&mut *host, &typed_node(node)).unwrap_or(false)));
+        }
+    }
+    if let Ok(mut answers) = NODE_ANSWERS.lock() {
+        store_answers(&mut answers, &online, fresh);
+    }
+    // The core's state can be started (or restarted) by its tick, so the check is handed over every tick.
+    crate::horizonvc_core::api::set_permission_check(node_answer);
+}
+
 /// The online real players (no fakes), with the reads the core needs. A player missing a name,
 /// dimension or position is left out for this tick.
 fn seen(host: &mut dyn ServerHost) -> Vec<Seen> {
@@ -296,6 +346,7 @@ impl Hooks for Mod {
             .collect();
         let out = tick(&guests);
         drop(guests);
+        refresh_node_answers(host, &players);
         for o in out {
             match o {
                 Out::Payload { player, channel, data } => {
@@ -363,5 +414,42 @@ mod tree_tests {
             }
             assert!(USAGES.iter().any(|(u, _)| *u == root), "{root}");
         }
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    #[test]
+    fn a_player_who_never_typed_a_command_is_asked_on_the_first_tick_they_are_seen() {
+        // The bug (2026-12-09): the provider was asked only on /voicechat, so a LuckPerms speak denial did nothing.
+        let answers = vec![(1, "voicechat.speak", true)];
+        assert_eq!(due_players(&answers, &[1, 2], 7), vec![2]);
+    }
+
+    #[test]
+    fn everyone_is_asked_again_on_a_refresh_tick() {
+        let answers = vec![(1, "voicechat.speak", true), (2, "voicechat.speak", true)];
+        assert_eq!(due_players(&answers, &[1, 2], REFRESH_TICKS * 3), vec![1, 2]);
+        assert!(due_players(&answers, &[1, 2], REFRESH_TICKS * 3 + 1).is_empty());
+    }
+
+    #[test]
+    fn fresh_answers_replace_old_ones_and_offline_players_are_dropped() {
+        let mut answers = vec![(1, "voicechat.speak", true), (1, "voicechat.listen", true), (3, "voicechat.speak", true)];
+        store_answers(&mut answers, &[1, 2], vec![(1, "voicechat.speak", false), (2, "voicechat.speak", true)]);
+        assert_eq!(answers, vec![(1, "voicechat.speak", false), (2, "voicechat.speak", true)]);
+    }
+
+    #[test]
+    fn a_stored_denial_beats_the_default_that_lets_everyone_speak() {
+        let player = 0x5eed_0000_0000_0000_0000_0000_0000_0042;
+        assert!(node_answer(player, 0, "voicechat.speak"), "no answer yet: the default lets everyone speak");
+        if let Ok(mut answers) = NODE_ANSWERS.lock() {
+            store_answers(&mut answers, &[player], vec![(player, "voicechat.speak", false), (player, "voicechat.listen", true)]);
+        }
+        assert!(!node_answer(player, 0, "voicechat.speak"));
+        assert!(node_answer(player, 0, "voicechat.listen"));
     }
 }
